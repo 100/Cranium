@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <math.h>
 #include <float.h>
+#include <stdint.h>
 #include <time.h>
 #include <stdlib.h>
 #include <stdio.h>

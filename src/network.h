@@ -100,19 +100,45 @@ Network* createNetwork(size_t numFeatures, size_t numHiddenLayers, size_t* hidde
     return network;
 }
 
+static void addBiasToEachRowInPlace(Matrix* A, Matrix* B){
+    assert(A->cols == B->cols && B->rows == 1);
+    size_t rows = A->rows;
+    size_t cols = A->cols;
+    const float* restrict bias = B->data;
+    for (size_t i = 0; i < rows; i++){
+        float* restrict row = A->data + i * cols;
+        for (size_t j = 0; j < cols; j++){
+            row[j] += bias[j];
+        }
+    }
+}
+
 void forwardPass(Network* network, Matrix* input){
     assert(input->cols == network->layers[0]->input->cols);
-    destroyMatrix(network->layers[0]->input);
-    network->layers[0]->input = copy(input);
-    int i;
-    Matrix* tmp,* tmp2;
-    for (i = 0; i < network->numConnections; i++){
-        tmp = multiply(network->layers[i]->input, network->connections[i]->weights);
-        tmp2 = addToEachRow(tmp, network->connections[i]->bias);
-        destroyMatrix(network->connections[i]->to->input);
-        network->connections[i]->to->input = tmp2;
-        destroyMatrix(tmp);
-        activateLayer(network->connections[i]->to);
+    Matrix* inBuf = network->layers[0]->input;
+    if (input != inBuf){
+        if (inBuf->rows != input->rows || inBuf->cols != input->cols){
+            destroyMatrix(inBuf);
+            network->layers[0]->input = copy(input);
+        }
+        else{
+            copyValuesInto(input, inBuf);
+        }
+    }
+    size_t batchRows = network->layers[0]->input->rows;
+    for (size_t i = 0; i < network->numConnections; i++){
+        Connection* con = network->connections[i];
+        Matrix* dst = con->to->input;
+        size_t outCols = con->weights->cols;
+        if (dst->rows != batchRows || dst->cols != outCols){
+            destroyMatrix(dst);
+            float* data = (float*)malloc(sizeof(float) * batchRows * outCols);
+            dst = createMatrix(batchRows, outCols, data);
+            con->to->input = dst;
+        }
+        multiplyInto(network->layers[i]->input, con->weights, dst);
+        addBiasToEachRowInPlace(dst, con->bias);
+        activateLayer(con->to);
     }
 }
 
