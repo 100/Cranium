@@ -53,6 +53,23 @@ static void optimize(ParameterSet params){
     Begin functions.
 */
 
+static void addOuterProductTo(Matrix* rowA, Matrix* rowB, Matrix* dst){
+    assert(rowA->rows == 1 && rowB->rows == 1);
+    assert(dst->rows == rowA->cols && dst->cols == rowB->cols);
+    const float* restrict a = rowA->data;
+    const float* restrict b = rowB->data;
+    float* restrict out = dst->data;
+    size_t rows = rowA->cols;
+    size_t cols = rowB->cols;
+    for (size_t i = 0; i < rows; i++){
+        float av = a[i];
+        float* restrict rowOut = out + i * cols;
+        for (size_t j = 0; j < cols; j++){
+            rowOut[j] += av * b[j];
+        }
+    }
+}
+
 void batchGradientDescent(Network* network, DataSet* data, DataSet* classes, LOSS_FUNCTION lossFunction, size_t batchSize, float learningRate, float searchTime, float regularizationStrength, float momentumFactor, int maxIters, int shuffle,  int verbose){
     assert(network->layers[0]->size == data->cols);
     assert(data->rows == classes->rows);
@@ -64,31 +81,24 @@ void batchGradientDescent(Network* network, DataSet* data, DataSet* classes, LOS
 
     // these will be reused per training instance
     Matrix* errori[network->numLayers];
-    Matrix* dWi[network->numConnections];
-    Matrix* dbi[network->numConnections];
     Matrix* regi[network->numConnections];
-    Matrix* beforeOutputT = createMatrixZeroes(network->layers[network->numLayers - 2]->size, 1);
+    errori[0] = NULL;
     for (i = 0; i < network->numConnections; i++){
-        errori[i] = createMatrixZeroes(1, network->layers[i]->size);
-        dWi[i] = createMatrixZeroes(network->connections[i]->weights->rows, network->connections[i]->weights->cols);
-        dbi[i] = createMatrixZeroes(1, network->connections[i]->bias->cols);
+        errori[i + 1] = createMatrixZeroes(1, network->layers[i + 1]->size);
         regi[i] = createMatrixZeroes(network->connections[i]->weights->rows, network->connections[i]->weights->cols);
     }
-    errori[i] = createMatrixZeroes(1, network->layers[i]->size);
 
     // these will be reused per training instance if network has hidden layers
     int numHidden = network->numLayers - 2;
-    Matrix** WTi,** errorLastTi,** fprimei,** inputTi;
+    Matrix** WTi = NULL,** errorLastTi = NULL,** fprimei = NULL;
     if (numHidden > 0){
         WTi = (Matrix**)malloc(sizeof(Matrix*) * numHidden);
         errorLastTi = (Matrix**)malloc(sizeof(Matrix*) * numHidden);
         fprimei = (Matrix**)malloc(sizeof(Matrix*) * numHidden);
-        inputTi = (Matrix**)malloc(sizeof(Matrix*) * numHidden);
         for (k = 0; k < numHidden; k++){
             WTi[k] = createMatrixZeroes(network->connections[k + 1]->weights->cols, network->connections[k + 1]->weights->rows);
             errorLastTi[k] = createMatrixZeroes(1, WTi[k]->cols);
             fprimei[k] = createMatrixZeroes(1, network->connections[k]->to->size);
-            inputTi[k] = createMatrixZeroes(network->connections[k]->from->size, 1);
         }
     }
 
@@ -124,6 +134,10 @@ void batchGradientDescent(Network* network, DataSet* data, DataSet* classes, LOS
             DataSet* batchClasses = classBatches[batch];
             Matrix** splitTraining = splitRows(batchTraining);
             Matrix** splitClasses = splitRows(batchClasses);
+            // weights stay constant across the batch, so transpose them once per batch
+            for (k = 0; k < numHidden; k++){
+                transposeInto(network->connections[k + 1]->weights, WTi[k]);
+            }
             for (training = 0; training < curBatchSize; training++){
                 // current data point to train on
                 Matrix* example = splitTraining[training];
@@ -149,16 +163,10 @@ void batchGradientDescent(Network* network, DataSet* data, DataSet* classes, LOS
                                 errori[layer]->data[j] -= target->data[j];
                             }
                         }
-
-                        // calculate dWi and dbi
-                        transposeInto(con->from->input, beforeOutputT);
-                        multiplyInto(beforeOutputT, errori[layer], dWi[layer - 1]);
-                        copyValuesInto(errori[layer], dbi[layer - 1]);
                     }
                     else{
                         // calculate error term for hidden layer
                         int hiddenLayer = layer - 1;
-                        transposeInto(network->connections[layer]->weights, WTi[hiddenLayer]);
                         multiplyInto(errori[layer + 1], WTi[hiddenLayer], errorLastTi[hiddenLayer]);
                         copyValuesInto(con->to->input, fprimei[hiddenLayer]);
                         float (*derivative)(float) = activationDerivative(con->to->activation);
@@ -166,35 +174,10 @@ void batchGradientDescent(Network* network, DataSet* data, DataSet* classes, LOS
                             fprimei[hiddenLayer]->data[j] = derivative(fprimei[hiddenLayer]->data[j]);
                         }
                         hadamardInto(errorLastTi[hiddenLayer], fprimei[hiddenLayer], errori[layer]);
-
-                        // calculate dWi and dbi
-                        transposeInto(con->from->input, inputTi[hiddenLayer]);
-                        multiplyInto(inputTi[hiddenLayer], errori[layer], dWi[layer - 1]);
-                        copyValuesInto(errori[layer], dbi[layer - 1]);
                     }
-                }
-
-                // add one example's contribution to total gradient
-                for (i = 0; i < network->numConnections; i++){
-                    addTo(dWi[i], dWi_avg[i]);
-                    addTo(dbi[i], dbi_avg[i]);
-                }
-
-                // zero out reusable matrices
-                zeroMatrix(beforeOutputT);
-                for (i = 0; i < network->numConnections; i++){
-                    zeroMatrix(errori[i]);
-                    zeroMatrix(dWi[i]);
-                    zeroMatrix(dbi[i]);
-                }
-                zeroMatrix(errori[i]);
-                if (numHidden > 0){
-                    for (i = 0; i < numHidden; i++){
-                        zeroMatrix(WTi[i]);
-                        zeroMatrix(errorLastTi[i]);
-                        zeroMatrix(fprimei[i]);
-                        zeroMatrix(inputTi[i]);
-                    }
+                    // accumulate this example's gradient directly into batch totals
+                    addOuterProductTo(con->from->input, errori[layer], dWi_avg[layer - 1]);
+                    addTo(errori[layer], dbi_avg[layer - 1]);
                 }
             }
 
@@ -239,11 +222,10 @@ void batchGradientDescent(Network* network, DataSet* data, DataSet* classes, LOS
                 scalarMultiply(dbi_last[i], -1);
             }
 
-            // zero out reusable average matrices and regularization matrices
+            // zero out reusable average matrices
             for (i = 0; i < network->numConnections; i++){
                 zeroMatrix(dWi_avg[i]);
                 zeroMatrix(dbi_avg[i]);
-                zeroMatrix(regi[i]);
             }
 
             // free list of training examples
@@ -278,15 +260,8 @@ void batchGradientDescent(Network* network, DataSet* data, DataSet* classes, LOS
     }
 
     // free all reusable matrices
-    destroyMatrix(beforeOutputT);
     for (i = 0; i < network->numConnections; i++){
-        destroyMatrix(errori[i]);
-        destroyMatrix(dWi[i]);
-        destroyMatrix(dbi[i]);
-    }
-    destroyMatrix(errori[i]);
-
-    for (i = 0; i < network->numConnections; i++){
+        destroyMatrix(errori[i + 1]);
         destroyMatrix(dWi_avg[i]);
         destroyMatrix(dbi_avg[i]);
         destroyMatrix(dWi_last[i]);
@@ -299,12 +274,10 @@ void batchGradientDescent(Network* network, DataSet* data, DataSet* classes, LOS
             destroyMatrix(WTi[i]);
             destroyMatrix(errorLastTi[i]);
             destroyMatrix(fprimei[i]);
-            destroyMatrix(inputTi[i]);
         }
         free(WTi);
         free(errorLastTi);
         free(fprimei);
-        free(inputTi);
     }
 }
 

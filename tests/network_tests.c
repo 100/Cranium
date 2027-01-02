@@ -91,5 +91,59 @@ int main(){
     destroyNetwork(networkNoHidden);
     destroyNetwork(fromFile2);
 
+    // test forwardPass buffer reuse across shape transitions, non-zero bias, and self-pass
+    {
+        size_t hs[] = {8};
+        Activation ha[] = {relu};
+        Network* net = createNetwork(4, 1, hs, ha, 3, linear);
+        for (size_t c = 0; c < net->numConnections; c++){
+            Matrix* w = net->connections[c]->weights;
+            Matrix* b = net->connections[c]->bias;
+            for (size_t idx = 0; idx < w->rows * w->cols; idx++){
+                w->data[idx] = (float)(((int)(idx * 3 + c * 5) % 9) - 4) * 0.25f;
+            }
+            for (size_t idx = 0; idx < b->cols; idx++){
+                b->data[idx] = (float)((int)idx - 2) * 0.125f;
+            }
+        }
+
+        // 1-row pass, 3-row pass, 1-row pass, then self-pass using layers[0]->input
+        size_t batchSizes[] = {1, 3, 1};
+        for (size_t bi = 0; bi < 3; bi++){
+            size_t rows = batchSizes[bi];
+            Matrix* in = createMatrixZeroes(rows, 4);
+            for (size_t r = 0; r < rows * 4; r++){
+                in->data[r] = (float)(((int)(r * 5 + bi) % 11) - 5) * 0.25f;
+            }
+            forwardPass(net, in);
+            Matrix* got = getOuput(net);
+            assert(got->rows == rows && got->cols == 3);
+
+            // reference calculation
+            Matrix* h1 = multiply(in, net->connections[0]->weights);
+            Matrix* h1b = addToEachRow(h1, net->connections[0]->bias);
+            relu(h1b);
+            Matrix* out = multiply(h1b, net->connections[1]->weights);
+            Matrix* outb = addToEachRow(out, net->connections[1]->bias);
+            for (size_t idx = 0; idx < rows * 3; idx++){
+                assert(fabsf(got->data[idx] - outb->data[idx]) <= 1e-5f);
+            }
+            if (bi == 2){
+                Matrix* snap = copy(got);
+                forwardPass(net, net->layers[0]->input);
+                for (size_t idx = 0; idx < rows * 3; idx++){
+                    assert(fabsf(getOuput(net)->data[idx] - snap->data[idx]) <= 1e-5f);
+                }
+                destroyMatrix(snap);
+            }
+            destroyMatrix(h1);
+            destroyMatrix(h1b);
+            destroyMatrix(out);
+            destroyMatrix(outb);
+            destroyMatrix(in);
+        }
+        destroyNetwork(net);
+    }
+
     return 0;
 }

@@ -291,50 +291,103 @@ void scalarMultiply(Matrix* orig, float c){
     }
 }
 
+#ifndef CRANIUM_USE_CBLAS
+static int craniumRangesOverlap(const float* a, size_t a_len, const float* b, size_t b_len){
+#ifdef UINTPTR_MAX
+    uintptr_t a0 = (uintptr_t)a;
+    uintptr_t a1 = a0 + a_len * sizeof(float);
+    uintptr_t b0 = (uintptr_t)b;
+    uintptr_t b1 = b0 + b_len * sizeof(float);
+    return (a0 < b1) && (b0 < a1);
+#else
+    (void)a;
+    (void)a_len;
+    (void)b;
+    (void)b_len;
+    return 1;
+#endif
+}
+
+static void craniumMultiplyIkj(size_t M, size_t K, size_t N,
+                               const float* restrict a,
+                               const float* restrict b,
+                               float* restrict c){
+    memset(c, 0, sizeof(float) * M * N);
+    size_t i = 0;
+    for (; i + 4 <= M; i += 4){
+        const float* restrict a0 = a + i * K;
+        const float* restrict a1 = a0 + K;
+        const float* restrict a2 = a1 + K;
+        const float* restrict a3 = a2 + K;
+        float* restrict c0 = c + i * N;
+        float* restrict c1 = c0 + N;
+        float* restrict c2 = c1 + N;
+        float* restrict c3 = c2 + N;
+        for (size_t k = 0; k < K; k++){
+            float v0 = a0[k];
+            float v1 = a1[k];
+            float v2 = a2[k];
+            float v3 = a3[k];
+            const float* restrict bk = b + k * N;
+            for (size_t j = 0; j < N; j++){
+                float bkj = bk[j];
+                c0[j] += v0 * bkj;
+                c1[j] += v1 * bkj;
+                c2[j] += v2 * bkj;
+                c3[j] += v3 * bkj;
+            }
+        }
+    }
+    for (; i < M; i++){
+        const float* restrict ai = a + i * K;
+        float* restrict ci = c + i * N;
+        for (size_t k = 0; k < K; k++){
+            float aik = ai[k];
+            const float* restrict bk = b + k * N;
+            for (size_t j = 0; j < N; j++){
+                ci[j] += aik * bk[j];
+            }
+        }
+    }
+}
+#endif
+
 Matrix* multiply(Matrix* A, Matrix* B){
     assert(A->cols == B->rows);
     float* data = (float*)malloc(sizeof(float) * A->rows * B->cols);
     Matrix* result = createMatrix(A->rows, B->cols, data);
-#ifdef CRANIUM_USE_CBLAS
-    zeroMatrix(result);
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, A->rows, B->cols
-    , A->cols, 1, A->data, A->cols, B->data, B->cols, 1, result->data, result->cols);
-    return result;
-#endif
-    int i, j;
-    for (i = 0; i < A->rows; i++){
-        for (j = 0; j < B->cols; j++){
-            float sum = 0;
-            int k;
-            for (k = 0; k < B->rows; k++){
-                sum += getMatrix(A, i, k) * getMatrix(B, k, j);
-            }
-            setMatrix(result, i, j, sum);
-        }
-    }
+    multiplyInto(A, B, result);
     return result;
 }
 
 void multiplyInto(Matrix* A, Matrix* B, Matrix* into){
+    assert(A->cols == B->rows);
+    assert(A->rows == into->rows && B->cols == into->cols);
 #ifdef CRANIUM_USE_CBLAS
     zeroMatrix(into);
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, A->rows, B->cols
     , A->cols, 1, A->data, A->cols, B->data, B->cols, 1, into->data, into->cols);
     return;
-#endif
-    assert(A->cols == B->rows);
-    assert(A->rows == into->rows && B->cols == into->cols);
-    int i, j;
-    for (i = 0; i < A->rows; i++){
-        for (j = 0; j < B->cols; j++){
+#else
+    size_t M = A->rows;
+    size_t K = A->cols;
+    size_t N = B->cols;
+    if (N >= 8 &&
+        !craniumRangesOverlap(into->data, M * N, A->data, M * K) &&
+        !craniumRangesOverlap(into->data, M * N, B->data, K * N)){
+        craniumMultiplyIkj(M, K, N, A->data, B->data, into->data);
+        return;
+    }
+    for (size_t i = 0; i < M; i++){
+        for (size_t j = 0; j < N; j++){
             float sum = 0;
-            int k;
-            for (k = 0; k < B->rows; k++){
+            for (size_t k = 0; k < K; k++){
                 sum += getMatrix(A, i, k) * getMatrix(B, k, j);
             }
             setMatrix(into, i, j, sum);
         }
     }
+#endif
 }
 
 Matrix* hadamard(Matrix* A, Matrix* B){
